@@ -2,28 +2,19 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
 
-from autossrf import discover
-
-
-MARKER = "autossrf-canary-unique-marker"
+import autossrf
 
 
-class Handler(BaseHTTPRequestHandler):
+class VulnerableHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        path = urlsplit(self.path)
-        if path.path == "/canary":
-            self.server.canary_hits += 1
-            body = MARKER.encode()
-        elif path.path == "/fetch" and parse_qs(path.query).get("url") == [self.server.canary_url]:
-            body = MARKER.encode()
-        elif path.path == "/redirect":
-            self.send_response(302)
-            self.send_header("Location", self.server.canary_url)
-            self.end_headers()
-            return
-        else:
-            body = b"no fetched response"
+        values = parse_qs(urlsplit(self.path).query)
+        for value in values.get("url", []):
+            if value.startswith(self.server.callback_base):
+                with urlopen(value, timeout=1):
+                    pass
+        body = b"request accepted"
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -33,55 +24,62 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-class DiscoveryTest(unittest.TestCase):
+class BlindDiscoveryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        cls.base = f"http://127.0.0.1:{cls.server.server_port}"
-        cls.canary_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        cls.canary_url = f"http://127.0.0.1:{cls.canary_server.server_port}/canary"
-        cls.canary_server.canary_hits = 0
-        cls.server.canary_url = cls.canary_url
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), VulnerableHandler)
+        cls.endpoint = f"http://127.0.0.1:{cls.server.server_port}/fetch"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.canary_thread = threading.Thread(target=cls.canary_server.serve_forever, daemon=True)
         cls.thread.start()
-        cls.canary_thread.start()
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
-        cls.canary_server.shutdown()
-        cls.canary_server.server_close()
         cls.thread.join()
-        cls.canary_thread.join()
 
-    def test_confirms_reflected_canary(self):
-        self.assertTrue(discover(f"{self.base}/fetch?url={{url}}", self.server.canary_url, MARKER))
+    def test_detects_silent_server_side_fetch(self):
+        with autossrf.CallbackReceiver("127.0.0.1", 0) as receiver:
+            self.server.callback_base = f"http://127.0.0.1:{receiver.port}"
+            found = autossrf.discover_parameters(
+                self.endpoint,
+                ["unused", "url"],
+                self.server.callback_base,
+                receiver,
+                wait_seconds=0.1,
+            )
+        self.assertEqual(found, ["url"])
 
-    def test_missing_marker_is_not_confirmed(self):
-        self.assertFalse(discover(f"{self.base}/other?url={{url}}", self.server.canary_url, MARKER))
+    def test_rejects_empty_parameter_name(self):
+        with autossrf.CallbackReceiver("127.0.0.1", 0) as receiver:
+            with self.assertRaisesRegex(ValueError, "parameter"):
+                autossrf.discover_parameters(self.endpoint, [""], "http://127.0.0.1:8000", receiver)
 
-    def test_rejects_bad_template(self):
-        with self.assertRaises(ValueError):
-            discover(f"{self.base}/fetch", self.server.canary_url, MARKER)
+    def test_no_callback_is_not_confirmed(self):
+        with autossrf.CallbackReceiver("127.0.0.1", 0) as receiver:
+            callback_base = f"http://127.0.0.1:{receiver.port}"
+            found = autossrf.discover_parameters(
+                self.endpoint, ["unused"], callback_base, receiver, wait_seconds=0.05
+            )
+        self.assertEqual(found, [])
 
-    def test_rejects_canary_on_target_origin(self):
-        with self.assertRaisesRegex(ValueError, "different origins"):
-            discover(f"{self.base}/fetch?url={{url}}", f"{self.base}/canary", MARKER)
+    def test_template_detects_callback(self):
+        with autossrf.CallbackReceiver("127.0.0.1", 0) as receiver:
+            callback_base = f"http://127.0.0.1:{receiver.port}"
+            self.server.callback_base = callback_base
+            confirmed = autossrf.discover_template(
+                f"{self.endpoint}?url={{url}}", callback_base, receiver, wait_seconds=0.1
+            )
+        self.assertTrue(confirmed)
 
-    def test_does_not_follow_target_redirect(self):
-        before = self.canary_server.canary_hits
-        self.assertFalse(discover(f"{self.base}/redirect?url={{url}}", self.server.canary_url, MARKER))
-        self.assertEqual(self.canary_server.canary_hits, before + 1)
-
-    def test_rejects_empty_marker(self):
-        with self.assertRaisesRegex(ValueError, "must not be empty"):
-            discover(f"{self.base}/fetch?url={{url}}", self.server.canary_url, "")
-
-    def test_rejects_url_credentials(self):
-        with self.assertRaisesRegex(ValueError, "without credentials"):
-            discover(f"http://user:pass@127.0.0.1/fetch?url={{url}}", self.server.canary_url, MARKER)
+    def test_template_rejects_same_callback_origin(self):
+        with autossrf.CallbackReceiver("127.0.0.1", 0) as receiver:
+            with self.assertRaisesRegex(ValueError, "different origins"):
+                autossrf.discover_template(
+                    f"{self.endpoint}?url={{url}}",
+                    self.endpoint.rsplit("/", 1)[0],
+                    receiver,
+                )
 
 
 if __name__ == "__main__":
