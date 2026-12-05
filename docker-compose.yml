@@ -1,0 +1,48 @@
+# AutoSSRF lab environment
+
+services:
+  # -- Attack surface 
+  # The only service exposed to the host. Sits on both networks, so it is
+  # the bridge an attacker abuses to reach `internal`.
+  vuln-app:
+    build: ./docker/vuln-app
+    container_name: autossrf-vuln-app
+    hostname: vuln-app
+    networks:
+      - edge
+      - internal
+    ports:
+      - "8080:8080" # placeholder; nothing listens yet
+
+  # -- Internal services (SSRF targets) 
+  # Attached to `internal` only -> unreachable from host/internet.
+  internal-api:
+    build: ./docker/internal-api
+    container_name: autossrf-internal-api
+    hostname: internal-api
+    networks:
+      - internal
+
+  metadata:
+    build: ./docker/metadata
+    container_name: autossrf-metadata
+    hostname: metadata
+    networks:
+      - internal
+
+  redis:
+    build: ./docker/redis
+    container_name: autossrf-redis
+    hostname: redis
+    networks:
+      - internal
+
+networks:
+  # Reachable from the host; this is where the attacker/tool connects.
+  edge:
+    driver: bridge
+
+  # `internal: true` -> Docker gives this network no gateway to the outside,
+  # and no ports can be published from it. Models a segmented internal LAN.
+  internal:
+    internal: true
