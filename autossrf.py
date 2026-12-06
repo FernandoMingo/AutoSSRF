@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -66,9 +66,21 @@ class Candidate:
     data: dict
 
 
+def _dedupe(candidates):
+    unique = {}
+    for candidate in candidates:
+        key = (candidate.endpoint_url, candidate.method, candidate.location, candidate.parameter_name)
+        unique.setdefault(key, candidate)
+    return list(unique.values())
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+# Redirect-refusing opener is stateless; build it once and reuse across probes.
+_OPENER = build_opener(NoRedirect)
 
 
 class CallbackReceiver:
@@ -151,7 +163,7 @@ def _config(value):
         raise ValueError("Target base URL cannot use port 0")
     if callback.query or callback.fragment:
         raise ValueError("Callback base URL cannot contain a query or fragment")
-    if _origin(config.base_url) == _origin(config.callback_base_url):
+    if callback.port != 0 and _origin(config.base_url) == _origin(config.callback_base_url):
         raise ValueError("Target and callback collector must use different origins")
     if not isinstance(config.timeout, (int, float)) or not math.isfinite(config.timeout) or config.timeout <= 0:
         raise ValueError("Timeout must be finite and positive")
@@ -163,6 +175,12 @@ def _config(value):
         raise ValueError("Crawl limit must be between 1 and 50 pages")
     if not isinstance(config.listen_port, int) or not 0 <= config.listen_port <= 65535:
         raise ValueError("Listener port must be between 0 and 65535")
+    if callback.port != 0:
+        advertised = callback.port if callback.port is not None else (443 if callback.scheme == "https" else 80)
+        if config.listen_port == 0 or advertised != config.listen_port:
+            raise ValueError(
+                "Callback URL port must be 0 (use the bound listener port) or equal listen_port"
+            )
     if config.seed_endpoints is not None and not isinstance(config.seed_endpoints, list):
         raise ValueError("seed_endpoints must be a JSON array")
     return config
@@ -249,11 +267,7 @@ def _seed_candidates(base_url, seeds):
                 if path and (path in forced_paths or _candidate_value(path[-1], value)):
                     candidates.append(Candidate(clean_endpoint, "POST", "json", name, path, deepcopy(payload)))
 
-    unique = {}
-    for candidate in candidates:
-        key = (candidate.endpoint_url, candidate.method, candidate.location, candidate.parameter_name)
-        unique.setdefault(key, candidate)
-    return list(unique.values())
+    return _dedupe(candidates)
 
 
 def _resolve_ref(schema, spec):
@@ -303,6 +317,20 @@ def _schema_payload(schema, path=(), spec=None, refs=()):
     return "", []
 
 
+def _merge_payload(skeleton, example):
+    """Overlay an OpenAPI example onto the schema-derived skeleton.
+
+    Example values win, but schema-only fields (e.g. url-format properties the
+    example omits) are kept so they are still probed.
+    """
+    if isinstance(skeleton, dict) and isinstance(example, dict):
+        merged = dict(skeleton)
+        for key, value in example.items():
+            merged[key] = _merge_payload(skeleton.get(key), value) if key in skeleton else value
+        return merged
+    return example
+
+
 def _openapi_seeds(base_url, spec):
     if not spec:
         return []
@@ -338,14 +366,14 @@ def _openapi_seeds(base_url, spec):
             body_spec = (request_body.get("content") or {}).get("application/json", {})
             if body_spec:
                 schema = body_spec.get("schema", {})
+                skeleton, url_paths = _schema_payload(schema, spec=spec)
                 if "example" in body_spec:
-                    payload = body_spec["example"]
-                    _, url_paths = _schema_payload(schema, spec=spec)
+                    payload = _merge_payload(skeleton, body_spec["example"])
                 elif body_spec.get("examples"):
-                    payload = next(iter(body_spec["examples"].values())).get("value", {})
-                    _, url_paths = _schema_payload(schema, spec=spec)
+                    example = next(iter(body_spec["examples"].values())).get("value", {})
+                    payload = _merge_payload(skeleton, example)
                 else:
-                    payload, url_paths = _schema_payload(schema, spec=spec)
+                    payload = skeleton
                 seeds.append(
                     {"url": endpoint, "method": "POST", "json": payload, "json_url_fields": url_paths}
                 )
@@ -393,7 +421,7 @@ def _crawl_candidates(base_url, max_pages, timeout):
     queue = deque([start])
     visited = set()
     found = []
-    opener = build_opener(NoRedirect)
+    opener = _OPENER
 
     def add_seed(seed):
         found.extend(_seed_candidates(base_url, [seed]))
@@ -412,7 +440,7 @@ def _crawl_candidates(base_url, max_pages, timeout):
             response = opener.open(request, timeout=timeout)
         except HTTPError as exc:
             response = exc
-        except (OSError, URLError):
+        except OSError:
             if current == start:
                 raise
             continue
@@ -466,11 +494,7 @@ def _crawl_candidates(base_url, max_pages, timeout):
                 }
             )
 
-    unique = {}
-    for candidate in found:
-        key = (candidate.endpoint_url, candidate.method, candidate.location, candidate.parameter_name)
-        unique.setdefault(key, candidate)
-    return list(unique.values())
+    return _dedupe(found)
 
 
 def _callback_base(config, receiver):
@@ -509,7 +533,7 @@ def _make_request(candidate, callback_url, timeout):
         headers = {}
 
     request = Request(url, data=body if candidate.method == "POST" else None, headers=headers, method=candidate.method)
-    opener = build_opener(NoRedirect)
+    opener = _OPENER
     try:
         response = opener.open(request, timeout=timeout)
     except HTTPError as exc:
@@ -569,11 +593,7 @@ def discover(target_config):
     candidates = _seed_candidates(config.base_url, seeds)
     if config.crawl:
         candidates.extend(_crawl_candidates(config.base_url, config.max_pages, config.timeout))
-        unique = {}
-        for candidate in candidates:
-            key = (candidate.endpoint_url, candidate.method, candidate.location, candidate.parameter_name)
-            unique.setdefault(key, candidate)
-        candidates = list(unique.values())
+        candidates = _dedupe(candidates)
     if len(candidates) > config.max_requests:
         candidates = candidates[:config.max_requests]
 
@@ -590,7 +610,7 @@ def discover(target_config):
             error = None
             try:
                 response_status, content_type, response_body = _make_request(candidate, callback_url, config.timeout)
-            except (OSError, URLError, ValueError) as exc:
+            except (OSError, ValueError) as exc:
                 error = str(exc)
             callback_received = receiver.wait(probe_id, config.callback_wait)
             status, explanation, rejection_evidence = _classify(
@@ -632,7 +652,7 @@ def main(argv=None):
         if isinstance(spec_path, str) and not Path(spec_path).is_absolute():
             config["openapi_spec"] = str(config_path.parent / spec_path)
         findings = discover(config)
-    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, URLError) as exc:
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         parser.exit(2, f"autossrf: {exc}\n")
 
     results = [finding.to_dict() for finding in findings]

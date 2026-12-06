@@ -292,6 +292,55 @@ class DiscoveryTest(unittest.TestCase):
                 }
             )
 
+    def test_rejects_callback_port_not_matching_listener(self):
+        with self.assertRaisesRegex(ValueError, "Callback URL port"):
+            autossrf.discover(
+                {
+                    "base_url": self.base_url,
+                    "callback_base_url": "http://127.0.0.1:8000",
+                    "listen_port": 9000,
+                    "crawl": False,
+                }
+            )
+
+    def test_openapi_url_field_absent_from_example_is_probed(self):
+        findings = autossrf.discover(
+            {
+                "base_url": self.base_url,
+                "callback_base_url": "http://127.0.0.1:0",
+                "listen_host": "127.0.0.1",
+                "listen_port": 0,
+                "callback_wait": 0.5,
+                "crawl": False,
+                "openapi_spec": {
+                    "openapi": "3.0.0",
+                    "paths": {
+                        "/openapi": {
+                            "post": {
+                                "requestBody": {
+                                    "content": {
+                                        "application/json": {
+                                            "schema": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "remote": {"type": "string", "format": "uri"},
+                                                    "note": {"type": "string"},
+                                                },
+                                            },
+                                            "example": {"note": "hi"},
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                },
+            }
+        )
+        by_name = {f.parameter_name: f for f in findings}
+        self.assertIn("remote", by_name)
+        self.assertEqual(by_name["remote"].status, "confirmed")
+
 
 if __name__ == "__main__":
     unittest.main()

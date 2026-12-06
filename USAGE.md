@@ -28,7 +28,11 @@ Example `lab-config.json`:
 
 Run `python3 autossrf.py --config lab-config.json`. The callback listener must
 be reachable from the lab application, and the callback origin must differ
-from the target origin. Crawl requests and probes stay on the configured
+from the target origin. The port in `callback_base_url` must either be `0`
+(advertise whichever port the listener actually bound, which is the safest
+choice) or match `listen_port` exactly; otherwise the config is rejected, since
+a mismatch would send callbacks to a port nothing is listening on and silently
+turn confirmed findings into `candidate` ones. Crawl requests and probes stay on the configured
 target origin; redirects and external links are not followed. OpenAPI input is
 JSON and may use local `$ref`s. Seed endpoint URLs must also stay on the
 configured origin.
