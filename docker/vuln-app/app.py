@@ -60,7 +60,13 @@ def fetch_url(url):
     A later hardened lab config will add allow/deny logic here, so every fetch
     is funnelled through this one function.
     """
-    parts = urlsplit(url)
+    # Parse defensively so malformed URLs return an ordinary failure result.
+    if not isinstance(url, str):
+        return {"ok": False, "url": url, "error": "invalid URL (not a string)"}
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return {"ok": False, "url": url, "error": "invalid URL"}
     if parts.scheme not in ("http", "https"):
         return {"ok": False, "url": url, "error": f"unsupported scheme: {parts.scheme or '(none)'}"}
     request = Request(url, headers={"User-Agent": "snapshot-service/1.0"})
@@ -97,7 +103,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
 
     def do_GET(self):
-        parts = urlsplit(self.path)
+        try:
+            parts = urlsplit(self.path)
+        except ValueError:
+            self._send(400, {"error": "invalid request target"})
+            return
         if parts.path == "/":
             self._send(200, LANDING_PAGE, "text/html; charset=utf-8")
         elif parts.path == "/health":
