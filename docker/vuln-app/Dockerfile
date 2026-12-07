@@ -1,10 +1,16 @@
-# vuln-app -- SSRF-vulnerable web application (PLACEHOLDER)
+# vuln-app -- intentionally SSRF-vulnerable lab web app.
 #
-# Stage 1: empty container. The actual vulnerable app (Python) is added
-# in a later stage. For now it just stays alive so the lab topology can
-# be brought up and the network isolation verified.
+# The only service published to the host. Sits on both `edge` and `internal`,
+# so an SSRF through it can reach services the client cannot. Pure stdlib
+# Python, no third-party packages. Never expose this outside the lab.
 
-FROM alpine:3.20
+FROM python:3.12-alpine
 
-# Keep the container running without any application logic.
-CMD ["sleep", "infinity"]
+WORKDIR /app
+COPY app.py .
+
+RUN adduser -D appuser
+USER appuser
+
+EXPOSE 8080
+CMD ["python", "-u", "app.py"]

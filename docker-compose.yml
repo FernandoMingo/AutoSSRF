@@ -12,7 +12,7 @@ services:
       - edge
       - internal
     ports:
-      - "8080:8080" # placeholder; nothing listens yet
+      - "8080:8080" # SSRF-vulnerable web app (the lab's entry point)
 
   # -- Internal services (SSRF targets) 
   # Attached to `internal` only -> unreachable from host/internet.
