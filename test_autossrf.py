@@ -6,6 +6,7 @@ import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
@@ -302,6 +303,18 @@ class DiscoveryTest(unittest.TestCase):
                     "crawl": False,
                 }
             )
+
+    def test_rejects_effective_callback_origin_matching_target(self):
+        config = autossrf._config(
+            {
+                "base_url": "http://lab.example:8000/",
+                "callback_base_url": "http://lab.example:0",
+                "listen_port": 8000,
+                "crawl": False,
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "different origins"):
+            autossrf._callback_base(config, SimpleNamespace(port=8000))
 
     def test_openapi_url_field_absent_from_example_is_probed(self):
         findings = autossrf.discover(

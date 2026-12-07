@@ -502,8 +502,12 @@ def _callback_base(config, receiver):
     if parts.port == 0:
         host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
         netloc = f"{host}:{receiver.port}"
-        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
-    return config.callback_base_url.rstrip("/")
+        callback_base = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    else:
+        callback_base = config.callback_base_url.rstrip("/")
+    if _origin(config.base_url) == _origin(callback_base):
+        raise ValueError("Target and callback collector must use different origins")
+    return callback_base
 
 
 def _make_request(candidate, callback_url, timeout):
